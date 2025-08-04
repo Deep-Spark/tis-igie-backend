@@ -1,0 +1,30 @@
+name: "resnet50"
+backend: "igie"
+max_batch_size: 16
+
+input [
+  {
+    name: "input"
+    data_type: TYPE_FP32
+    dims: [3, 224, 224]
+  }
+]
+output [
+  {
+    name: "output"
+    data_type: TYPE_FP32
+    dims: [1000]
+  }
+]
+instance_group [
+  {
+    count: 2
+    kind: KIND_GPU
+    gpus: [0]
+  },
+  {
+    count: 2
+    kind: KIND_GPU
+    gpus: [1]
+  }
+]
