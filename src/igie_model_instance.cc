@@ -516,11 +516,15 @@ char* ModelInstanceState::GetPaddedInput(
     }
     memset((void *)padding_buffer, 0, padding_byte_size);
 
-    // again: we only support two dims ragged-batching case now.
+    // we assume the sequence dimension is the dimension next to the batch dimension, and the first dimensions are the batch dimension.
     uint32_t b = shape.at(0); // batch dim
     uint32_t s = shape.at(1); // sequence dim
     uint32_t pb = padding_shape.at(0); // padding batch dim
     uint32_t ps = padding_shape.at(1); // padding sequence dim
+    for (uint32_t i = 2; i < shape.size(); i++) {
+      s *= shape[i];
+      ps *= padding_shape[i];
+    }
 
     if (dtype == TRITONSERVER_TYPE_INVALID) {
       LOG_MESSAGE(TRITONSERVER_LOG_ERROR, ("Got TRITONSERVER_TYPE_INVALID while try to padding input."));
@@ -768,20 +772,49 @@ ModelInstanceState::ProcessRequests(
 
     LOG_MESSAGE(TRITONSERVER_LOG_INFO, (" process with input " + std::string(req_input_name) + ", total " + std::to_string(input_buffer_byte_size) +" bytes\n").c_str());
 
+    std::vector<int64_t> input_shape_vec = GetModuleInputShape(req_input_name);   
+
     assert(req_dtype == GetModuleInputDType(req_input_name));
     // the dims should equal while dims value may vary dynamically.
-    assert(req_shape_vec.size() == GetModuleInputShape(req_input_name).size());
+    assert(req_shape_vec.size() == input_shape_vec.size());
+
+
+    std::cout << " req_shape_vec: [ ";
+    for (int i=0; i< req_shape_vec.size(); i++){
+      std::cout << req_shape_vec.at(i)  << " ";
+    }
+    std::cout << "] \n";
+
+    std::cout << " input_shape_vec: [ ";
+    for (int i=0; i< input_shape_vec.size(); i++){
+      std::cout << input_shape_vec.at(i)  << " ";
+    }
+    std::cout << "] \n";
+
+    /*
+      flatten the sequence dimension to get the actual sequence length.
+      we support two kind of input shape, one is [batch, seq_len] which may be used in NLP like bert, the other is [batch, channel, height, width] which may be used in CV like resnet, so we need to flatten the sequence dimension to get the actual sequence length.
+
+      so, we assume the sequence dimension is the dimension next to the batch dimension, and the first dimensions are the batch dimension.
+
+      E.G 
+      In Bert, the input shape may be [batch, seq_len] like [32, 128], so, the req_seq_size is 128.
+      in resent, the input shape may be [batch, channel, height, width] like [32, 3, 224, 224], so, the req_seq_size is 3x224x224=150528.
+      */
+    uint32_t _req_seq_len = 1;
+    uint32_t _input_seq_len = 1;
+    for (uint32_t i = 1; i < req_shape_vec.size(); i++) {
+      _req_seq_len *= req_shape_vec[i];
+      _input_seq_len *= input_shape_vec[i];
+    }
 
     tvm::runtime::NDArray input_placeholder = GetInputPlaceHolder(req_input_name);
     uint32_t expected_byte_size = GetModuleInputNBytes(req_input_name);
     
-    std::vector<int64_t> input_shape_vec = GetModuleInputShape(req_input_name);   
-
     // check if need padding seq
-    if ((req_shape_vec[1] < input_shape_vec[1])) {
+    if (_req_seq_len < _input_seq_len) {
       if (AllowRaggedBatch(req_input_name)) {
         _is_seq_padded = true;
-        _req_seq_size = req_shape_vec[1];
       } else {
         LOG_MESSAGE(
           TRITONSERVER_LOG_ERROR,
@@ -856,15 +889,16 @@ ModelInstanceState::ProcessRequests(
 
     _get_output(idx, output_placeholder);
 
-    // std::cout << iter->first << " Shape: [ ";
-    // for (int i=0; i< shape.size(); i++){
-    //   std::cout << shape.at(i)  << " ";
-    // }
-    // std::cout << "] DType: " << TRITONSERVER_DataTypeString(dtype) << "\n";
+    std::cout << iter->first << " Shape: [ ";
+    for (int i=0; i< shape.size(); i++){
+      std::cout << shape.at(i)  << " ";
+    }
+    std::cout << "] DType: " << TRITONSERVER_DataTypeString(dtype) << "\n";
 
     // as igie does not support dynamic-inference now, we should split output based on context above.
     if (_is_batch_padded) {
       std::vector<int64_t> split_shape = shape;
+      // split the batch dimension, only keep the requested batch size.
       split_shape[0] = _req_batch_size;
       
       // we use TVM CreateView() to fetch real-part of output which will greatly reduce D2H time, especially for large output.
@@ -881,14 +915,10 @@ ModelInstanceState::ProcessRequests(
       memset((void *)output_buffer, 0, output_byte_size);
       split_output_placeholder.CopyToBytes((void*)output_buffer, output_byte_size);
 
-      if (_is_seq_padded) {
-        split_shape[1] = _req_seq_size;
-        char* non_pad_buffer = GetNonPaddedOutput(output_buffer, shape, split_shape, dtype);
-        responder.ProcessTensor(iter->first, dtype, split_shape, non_pad_buffer, TRITONSERVER_MEMORY_CPU, 0);
-        free(non_pad_buffer);
-      } else {
-        responder.ProcessTensor(iter->first, dtype, split_shape, output_buffer, TRITONSERVER_MEMORY_CPU, 0);
-      }
+      // there is a logic bug here, we could not counter out accurately how long to discard the padding sequence, it depends on different models.
+      // so, we keep the padding sequence for now, and we will fix it in the future.
+      // for now, we could only split by the batching dimension.
+      responder.ProcessTensor(iter->first, dtype, split_shape, output_buffer, TRITONSERVER_MEMORY_CPU, 0);
       // don't forget to free buffer after used.
       free(output_buffer);
     } else {
@@ -901,15 +931,8 @@ ModelInstanceState::ProcessRequests(
       memset((void *)output_buffer, 0, output_byte_size);
       output_placeholder.CopyToBytes((void*)output_buffer, output_byte_size);
 
-      if (_is_seq_padded) {
-        std::vector<int64_t> split_shape = shape;
-        split_shape[1] = _req_seq_size;
-        char* non_pad_buffer = GetNonPaddedOutput(output_buffer, shape, split_shape, dtype);
-        responder.ProcessTensor(iter->first, dtype, split_shape, non_pad_buffer, TRITONSERVER_MEMORY_CPU, 0);
-        free(non_pad_buffer);
-      } else {
-        responder.ProcessTensor(iter->first, dtype, shape, output_buffer, TRITONSERVER_MEMORY_CPU, 0);
-      }
+      // same to above, we keep the padding sequence for now, and we will fix it in the future.
+      responder.ProcessTensor(iter->first, dtype, shape, output_buffer, TRITONSERVER_MEMORY_CPU, 0);
       // don't forget to free buffer after used.
       free(output_buffer);
     }
