@@ -746,6 +746,58 @@ ModelInstanceState::ProcessRequests(
     std::vector<int64_t> req_shape_vec {};
     for (uint32_t iter = 0; iter < req_dims; iter++) { req_shape_vec.push_back(req_shape[iter]); }
 
+    if (SupportsDynamicBatching() && (req_dims > 0)) {
+      int64_t total_batch_size = 0;
+      for (uint32_t r = 0; r < request_count; ++r) {
+        TRITONBACKEND_Input* batch_input = nullptr;
+        TRITONSERVER_Error* err = TRITONBACKEND_RequestInput(requests[r], req_input_name, &batch_input);
+        if (err != nullptr) {
+          LOG_MESSAGE(
+              TRITONSERVER_LOG_ERROR,
+              ("Failed to get request input " + std::string(req_input_name)).c_str());
+          TRITONSERVER_ErrorDelete(err);
+          continue;
+        }
+
+        TRITONSERVER_DataType batch_dtype;
+        const int64_t* batch_shape;
+        uint32_t batch_dims;
+        err = TRITONBACKEND_InputProperties(
+            batch_input, nullptr, &batch_dtype, &batch_shape, &batch_dims, nullptr,
+            nullptr);
+        if (err != nullptr) {
+          LOG_MESSAGE(
+              TRITONSERVER_LOG_ERROR,
+              ("Failed to get input properties for " + std::string(req_input_name))
+                  .c_str());
+          TRITONSERVER_ErrorDelete(err);
+          continue;
+        }
+
+        if ((batch_dims != req_dims) || (batch_dtype != req_dtype)) {
+          LOG_MESSAGE(
+              TRITONSERVER_LOG_ERROR,
+              ("Inconsistent request input metadata for " + std::string(req_input_name))
+                  .c_str());
+          continue;
+        }
+        for (uint32_t dim = 1; dim < req_dims; ++dim) {
+          if (batch_shape[dim] != req_shape_vec[dim]) {
+            LOG_MESSAGE(
+                TRITONSERVER_LOG_ERROR,
+                ("Inconsistent non-batch input shape for " +
+                 std::string(req_input_name))
+                    .c_str());
+          }
+        }
+
+        total_batch_size += batch_shape[0];
+      }
+      if (total_batch_size > 0) {
+        req_shape_vec[0] = total_batch_size;
+      }
+    }
+
     const char* input_buffer = nullptr;
     size_t input_buffer_byte_size;
     TRITONSERVER_MemoryType input_buffer_memory_type;
